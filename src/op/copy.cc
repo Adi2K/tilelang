@@ -796,14 +796,6 @@ bool CopyNode::CheckTMemStore(Target target) const {
          dst.scope() == "shared.tmem";
 }
 
-// Checks if copy can use cp.async global->shared path.
-// Requirements:
-// - target has async copy capability
-// - source is global and destination is shared/shared.dyn
-// - source/destination dtypes match
-// - vectorized copy width (bytes) is one of {4, 8, 16}
-// - if OOB guards are required, only a *uniform* (scalar) source predicate
-//   is supported (dst must be in-bounds)
 bool CopyNode::CheckCPAsyncCopy(Target target, const LayoutMap &layout_map,
                                 arith::Analyzer *analyzer) const {
   if (!TargetHasAsyncCopy(target)) {
@@ -815,9 +807,15 @@ bool CopyNode::CheckCPAsyncCopy(Target target, const LayoutMap &layout_map,
   if (src->dtype != dst->dtype) {
     return false;
   }
-  // Skip vectorize size check here because, during the Infer Layout stage,
-  // the layout is not stable and the vectorized size cannot be determined.
   return true;
+}
+
+bool CopyNode::CheckSIMDGroupStore(Target target) const {
+  if (TargetIsMetal(target)) {
+    return (src.scope() == "metal.simdgroup") &&
+           (dst.scope() == "metal.simdgroup");
+  }
+  return false;
 }
 
 // Selects the most specific copy instruction for the given target and buffers.
@@ -892,6 +890,8 @@ CopyInst CopyNode::GetCopyInst(Target target, bool disable_tma_lower,
     return CopyInst::kTMemLoad;
   } else if (CheckTMemStore(target)) {
     return CopyInst::kTMemStore;
+  } else if (CheckSIMDGroupStore(target)) {
+    return CopyInst::kMetalSIMDGroup;
   } else if (in_pipeline) {
     using namespace tvm::transform;
     PassContext pass_ctx = PassContext::Current();
