@@ -184,10 +184,10 @@ std::pair<int, int> GemmWarpPolicyNode::computeWarpPartition(
 
   int m_warp = 1, n_warp = 1;
   int kMPerWarp = 16; // Rows processed by a single warp
-  if (TargetIsMetal(target)) {
-    kMPerWarp = 8;
-  }
   int kNPerWarp = 8; // Columns processed by a single warp
+  if (TargetIsMetal(target)) {
+    kNPerWarp = 16;
+  }
   if (TargetIsVolta(target)) {
     kNPerWarp = 16;
   } else if (TargetIsCDNA(target)) {
