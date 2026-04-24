@@ -1,5 +1,6 @@
 import argparse
 import logging
+import os
 import time
 
 import torch
@@ -8,6 +9,8 @@ import tilelang
 import tilelang.language as T
 
 logging.getLogger("tilelang").setLevel(logging.WARNING)
+
+BACKEND_ENV_VAR = "TILELANG_METAL_GEMM_BACKEND"
 
 BLOCK_CONFIGS = [
     (16, 16, 16),
@@ -71,6 +74,39 @@ def bench_tilelang(M, N, K, block_M, block_N, block_K, warmup, repeats):
     return _tflops(M, N, K, avg_s)
 
 
+def _run_backend_sweep(backend, M, N, K, ref_tflops, configs, warmup, repeats, sweep):
+    """Run the per-config TileLang benchmark loop for a single backend.
+
+    Returns (best_tflops, best_config) for optional downstream reporting.
+    Any exception inside the loop (e.g. cooperative_tensor failing to
+    compile on M3) is caught and printed so the outer sweep can continue.
+    """
+    print(f"{'block (M,N,K)':>16s} | {'TileLang':>14s} | {'Ratio':>6s}")
+    print("-" * 44)
+
+    best_tflops = 0.0
+    best_config = configs[0]
+    for bM, bN, bK in configs:
+        try:
+            tl = bench_tilelang(M, N, K, bM, bN, bK, warmup, repeats)
+            ratio = tl / ref_tflops * 100
+            if tl > best_tflops:
+                best_tflops = tl
+                best_config = (bM, bN, bK)
+            print(f"{f'({bM},{bN},{bK})':>16s} | {tl:>10.1f} TFLOPS | {ratio:>5.0f}%")
+        except Exception as e:
+            print(f"{f'({bM},{bN},{bK})':>16s} | {'FAILED':>14s} | "
+                  f"compile failed: {type(e).__name__}: {e}")
+
+    if sweep:
+        print()
+        print(f"Best config: {best_config}")
+        print(f"Best TFlops: {best_tflops:.1f}")
+        print(f"Reference TFlops (PyTorch MPS): {ref_tflops:.1f}")
+
+    return best_tflops, best_config
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Metal GEMM Benchmark (simdgroup)")
     parser.add_argument("--m", type=int, default=4096)
@@ -79,6 +115,12 @@ if __name__ == "__main__":
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--repeats", type=int, default=100)
     parser.add_argument("--sweep", action="store_true", help="Sweep all block configs instead of using default (64,64,32)")
+    parser.add_argument(
+        "--backend",
+        choices=("simdgroup", "cooperative_tensor", "auto", "all"),
+        default="all",
+        help="T.gemm Metal backend. 'all' sweeps simdgroup then cooperative_tensor.",
+    )
     args = parser.parse_args()
 
     M, N, K = args.m, args.n, args.k
@@ -95,25 +137,36 @@ if __name__ == "__main__":
 
     configs = BLOCK_CONFIGS if args.sweep else [(64, 64, 32)]
 
-    print(f"{'block (M,N,K)':>16s} | {'TileLang':>14s} | {'Ratio':>6s}")
-    print("-" * 44)
+    backends_to_sweep = (
+        ["simdgroup", "cooperative_tensor"] if args.backend == "all" else [args.backend]
+    )
 
-    best_tflops = 0.0
-    best_config = configs[0]
-    for bM, bN, bK in configs:
+    for backend in backends_to_sweep:
+        prev = os.environ.get(BACKEND_ENV_VAR)
+        os.environ[BACKEND_ENV_VAR] = backend
         try:
-            tl = bench_tilelang(M, N, K, bM, bN, bK, args.warmup, args.repeats)
-            ratio = tl / ref_tflops * 100
-            tag = ""
-            if tl > best_tflops:
-                best_tflops = tl
-                best_config = (bM, bN, bK)
-            print(f"{f'({bM},{bN},{bK})':>16s} | {tl:>10.1f} TFLOPS | {ratio:>5.0f}%")
-        except Exception as e:
-            print(f"{f'({bM},{bN},{bK})':>16s} | {'FAILED':>14s} | {e}")
+            from tilelang.jit.adapter.torch.metal import metal_gemm_backend
+            metal_gemm_backend.cache_clear()
+            # Drop any previously compiled kernels so the new backend is
+            # actually used rather than hitting the JIT cache.
+            if hasattr(matmul_simdgroup, "_kernel_cache"):
+                matmul_simdgroup._kernel_cache.clear()
+            if hasattr(matmul_simdgroup, "_tuner_cache"):
+                matmul_simdgroup._tuner_cache.clear()
 
-    if args.sweep:
-        print()
-        print(f"Best config: {best_config}")
-        print(f"Best TFlops: {best_tflops:.1f}")
-        print(f"Reference TFlops (PyTorch MPS): {ref_tflops:.1f}")
+            print(f"=== backend={backend} ===")
+            try:
+                _run_backend_sweep(
+                    backend, M, N, K, ref_tflops, configs,
+                    args.warmup, args.repeats, args.sweep,
+                )
+            except Exception as e:
+                print(f"compile failed: {type(e).__name__}: {e}")
+            print()
+        finally:
+            if prev is None:
+                os.environ.pop(BACKEND_ENV_VAR, None)
+            else:
+                os.environ[BACKEND_ENV_VAR] = prev
+            from tilelang.jit.adapter.torch.metal import metal_gemm_backend
+            metal_gemm_backend.cache_clear()
