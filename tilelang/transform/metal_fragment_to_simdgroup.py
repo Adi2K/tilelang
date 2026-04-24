@@ -49,7 +49,7 @@ def _collect_fragment_gemm_accum_vars(body: tir.Stmt) -> set:
     return accum_vars
 
 
-def _remap_buffer(buf, var_map):
+def _remap_buffer(buf, var_map, target_scope: str):
     old_data = buf.data
     new_data = var_map.get(old_data, None)
     if new_data is None:
@@ -59,13 +59,13 @@ def _remap_buffer(buf, var_map):
         buf.dtype,
         buf.name,
         data=new_data,
-        scope="metal.cooperative_tensor",
+        scope=target_scope,
         data_alignment=buf.data_alignment,
         offset_factor=buf.offset_factor,
     )
 
 
-def _rewrite_scope(body, var_map):
+def _rewrite_scope(body, var_map, target_scope: str):
     buf_map = {}
 
     def _pre_order(stmt):
@@ -73,7 +73,7 @@ def _rewrite_scope(body, var_map):
             new_alloc_bufs = []
             changed = False
             for buf in stmt.alloc_buffers:
-                new_buf = _remap_buffer(buf, var_map)
+                new_buf = _remap_buffer(buf, var_map, target_scope)
                 new_alloc_bufs.append(new_buf)
                 if not new_buf.same_as(buf):
                     buf_map[buf] = new_buf
@@ -110,27 +110,35 @@ def _rewrite_scope(body, var_map):
     return tir.stmt_functor.ir_transform(body, _pre_order, None, ["tir.Block", "tir.Allocate"])
 
 
-@prim_func_pass(opt_level=0, name="tl.MetalFragmentToCooperativeTensor")
-class MetalFragmentToCooperativeTensor:
-    def transform_function(self, func: tir.PrimFunc, mod: IRModule, ctx) -> tir.PrimFunc:
-        target = func.attrs.get("target", None)
-        if target is None or target.kind.name != "metal":
-            return func
+def _make_metal_fragment_to_pass(pass_name: str, target_scope: str):
+    @prim_func_pass(opt_level=0, name=pass_name)
+    class _Pass:
+        def transform_function(self, func: tir.PrimFunc, mod: IRModule, ctx) -> tir.PrimFunc:
+            target = func.attrs.get("target", None)
+            if target is None or target.kind.name != "metal":
+                return func
 
-        accum_vars = _collect_fragment_gemm_accum_vars(func.body)
-        if not accum_vars:
-            return func
+            accum_vars = _collect_fragment_gemm_accum_vars(func.body)
+            if not accum_vars:
+                return func
 
-        var_map: dict = {}
-        for var in accum_vars:
-            ptr_type = var.type_annotation
-            new_ptr = PointerType(ptr_type.element_type, "metal.cooperative_tensor")
-            new_var = tir.Var(var.name, new_ptr)
-            var_map[var] = new_var
+            var_map: dict = {}
+            for var in accum_vars:
+                ptr_type = var.type_annotation
+                new_ptr = PointerType(ptr_type.element_type, target_scope)
+                new_var = tir.Var(var.name, new_ptr)
+                var_map[var] = new_var
 
-        new_body = _rewrite_scope(func.body, var_map)
-        return func.with_body(new_body)
+            new_body = _rewrite_scope(func.body, var_map, target_scope)
+            return func.with_body(new_body)
+
+    return _Pass
 
 
-# Keep backward-compatible alias
-MetalFragmentToSimdgroup = MetalFragmentToCooperativeTensor
+MetalFragmentToCooperativeTensor = _make_metal_fragment_to_pass(
+    "tl.MetalFragmentToCooperativeTensor", "metal.cooperative_tensor"
+)
+
+MetalFragmentToSimdgroup = _make_metal_fragment_to_pass(
+    "tl.MetalFragmentToSimdgroup", "metal.simdgroup"
+)
