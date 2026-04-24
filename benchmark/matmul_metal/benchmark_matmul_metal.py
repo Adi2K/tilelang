@@ -143,30 +143,33 @@ if __name__ == "__main__":
 
     for backend in backends_to_sweep:
         prev = os.environ.get(BACKEND_ENV_VAR)
+        prev_disable_cache = os.environ.get("TILELANG_DISABLE_CACHE")
         os.environ[BACKEND_ENV_VAR] = backend
+        # Force a full recompile: tilelang's KernelCache._memory_cache key
+        # does not include TILELANG_METAL_GEMM_BACKEND, so the second
+        # backend of a sweep would otherwise hit the cached kernel from the
+        # first backend and report its numbers under the wrong label.
+        os.environ["TILELANG_DISABLE_CACHE"] = "1"
         try:
             from tilelang.jit.adapter.torch.metal import metal_gemm_backend
             metal_gemm_backend.cache_clear()
-            # Drop any previously compiled kernels so the new backend is
-            # actually used rather than hitting the JIT cache.
-            if hasattr(matmul_simdgroup, "_kernel_cache"):
-                matmul_simdgroup._kernel_cache.clear()
-            if hasattr(matmul_simdgroup, "_tuner_cache"):
-                matmul_simdgroup._tuner_cache.clear()
+            matmul_simdgroup._kernel_cache.clear()
+            matmul_simdgroup._tuner_cache.clear()
 
             print(f"=== backend={backend} ===")
-            try:
-                _run_backend_sweep(
-                    backend, M, N, K, ref_tflops, configs,
-                    args.warmup, args.repeats, args.sweep,
-                )
-            except Exception as e:
-                print(f"compile failed: {type(e).__name__}: {e}")
+            _run_backend_sweep(
+                backend, M, N, K, ref_tflops, configs,
+                args.warmup, args.repeats, args.sweep,
+            )
             print()
         finally:
             if prev is None:
                 os.environ.pop(BACKEND_ENV_VAR, None)
             else:
                 os.environ[BACKEND_ENV_VAR] = prev
+            if prev_disable_cache is None:
+                os.environ.pop("TILELANG_DISABLE_CACHE", None)
+            else:
+                os.environ["TILELANG_DISABLE_CACHE"] = prev_disable_cache
             from tilelang.jit.adapter.torch.metal import metal_gemm_backend
             metal_gemm_backend.cache_clear()
