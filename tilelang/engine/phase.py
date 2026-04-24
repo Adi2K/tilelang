@@ -191,11 +191,20 @@ def LowerAndLegalize(mod: IRModule, target: Target) -> IRModule:
     # print("After InjectSoftwarePipeline")
     # print(mod)
     mod = tilelang.transform.Simplify()(mod)
-    # On Metal, rewrite local.fragment GEMM accumulators to metal.cooperative_tensor
-    # before layout inference (which would otherwise require a layout for them)
-    from tilelang.transform.metal_fragment_to_simdgroup import MetalFragmentToCooperativeTensor
+    # On Metal, rewrite local.fragment GEMM accumulators to the target scope
+    # (metal.simdgroup on M1–M4, metal.cooperative_tensor on M5+ NAX) before
+    # layout inference. Selector: TILELANG_METAL_GEMM_BACKEND env var, default
+    # "auto" with runtime MPP probe.
+    from tilelang.transform.metal_fragment_to_simdgroup import (
+        MetalFragmentToCooperativeTensor,
+        MetalFragmentToSimdgroup,
+    )
+    from tilelang.jit.adapter.torch.metal import metal_gemm_backend
 
-    mod = MetalFragmentToCooperativeTensor()(mod)
+    if metal_gemm_backend() == "simdgroup":
+        mod = MetalFragmentToSimdgroup()(mod)
+    else:
+        mod = MetalFragmentToCooperativeTensor()(mod)
     # Infer memory layouts for fragments and shared memory
     mod = tilelang.transform.LayoutInference()(mod)
     # Visualize the layout
