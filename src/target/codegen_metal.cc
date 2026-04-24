@@ -20,20 +20,27 @@
 /*!
  * \file codegen_metal.cc
  *
- * Metal codegen for TileLang, with Apple M5+ NAX tensor core support via
- * MetalPerformancePrimitives (MPP) matmul2d.
+ * Metal codegen for TileLang, supporting both classic simdgroup_matrix
+ * (Apple M1-M4) and the M5+ NAX tensor-core path via MetalPerformancePrimitives
+ * (MPP) matmul2d.
  *
  * == Architecture Overview ==
  *
- * Two paths exist for matrix operations on Metal:
+ * Two paths exist for matrix operations on Metal. Both are live; selection
+ * happens Python-side in tilelang/engine/phase.py based on the env var
+ * TILELANG_METAL_GEMM_BACKEND={simdgroup,cooperative_tensor,auto} (default
+ * "auto" probes xcrun metal for MPP support at first use).
  *
  * 1. simdgroup_matrix (M1-M4): Uses `simdgroup_matrix<T, 8, 8>` types with
  *    `simdgroup_load/store/multiply_accumulate`.  8×8 tiles, 64 elements per
- *    tile, 2 elements per thread (32 threads/simdgroup).
+ *    tile, 2 elements per thread (32 threads/simdgroup). Driven from
+ *    MPSSimdgroupEmitter via the four simdgroup_* TIR builtins.
  *
  * 2. cooperative_tensor (M5+ NAX): Uses `mpp::tensor_ops::matmul2d` from the
  *    MetalPerformancePrimitives framework.  16×16 base fragments, 8 elements
  *    per thread.  Requires Metal Shading Language 4.0 and the MPP header.
+ *    Driven from MPSIntrinEmitter via the four cooperative_tensor_* TIR
+ *    builtins.
  *
  * == MPP matmul2d Codegen Design ==
  *
