@@ -72,3 +72,72 @@ class MetalKernelAdapter(BaseKernelAdapter):
             self._kernel = launcher
 
         return self._kernel
+
+
+# ---------------------------------------------------------------------------
+# Backend selection for T.gemm Metal lowering
+# ---------------------------------------------------------------------------
+
+import os as _os
+from functools import lru_cache as _lru_cache
+
+_ENV_VAR = "TILELANG_METAL_GEMM_BACKEND"
+_VALID_BACKENDS = ("simdgroup", "cooperative_tensor", "auto")
+
+
+@_lru_cache(maxsize=1)
+def metal_gemm_backend() -> str:
+    """Return the active Metal T.gemm lowering backend.
+
+    Reads TILELANG_METAL_GEMM_BACKEND env var. Values:
+      - "simdgroup"           : use simdgroup_matrix (M1–M5, always works).
+      - "cooperative_tensor"  : use MPP matmul2d (M5+ NAX only).
+      - "auto" (default)      : probe at first call; pick cooperative_tensor
+                                if MPP matmul2d compiles, else simdgroup.
+
+    Cached with lru_cache so the probe runs at most once per process.
+    """
+    raw = _os.environ.get(_ENV_VAR, "auto").strip().lower()
+    if raw not in _VALID_BACKENDS:
+        raise ValueError(
+            f"{_ENV_VAR}={raw!r} is not one of {_VALID_BACKENDS}"
+        )
+    if raw != "auto":
+        return raw
+    return _probe_cooperative_tensor_support()
+
+
+def _probe_cooperative_tensor_support() -> str:
+    """One-shot compile of a trivial MPP matmul2d snippet; fall back to
+    simdgroup if it doesn't compile. This is the cheap alternative to
+    linking against MTLDevice for family detection from Python."""
+    probe_msl = """
+#include <metal_stdlib>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+kernel void __probe() {
+    constexpr auto __d = mpp::tensor_ops::matmul2d_descriptor(
+        16, 16, 32, false, false, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<__d, metal::execution_simdgroups<1>> __op;
+    auto __ct_a = __op.get_left_input_cooperative_tensor<half, half, float>();
+    (void)__ct_a;
+}
+"""
+    import subprocess, tempfile, pathlib as _pl
+    with tempfile.TemporaryDirectory() as td:
+        p = _pl.Path(td)
+        (p / "probe.metal").write_text(probe_msl)
+        try:
+            res = subprocess.run(
+                ["xcrun", "metal", "-x", "metal", "-c",
+                 "-std=metal4.0",
+                 str(p / "probe.metal"),
+                 "-o", str(p / "probe.air")],
+                capture_output=True, timeout=15,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            return "simdgroup"
+        if res.returncode == 0:
+            return "cooperative_tensor"
+        return "simdgroup"
