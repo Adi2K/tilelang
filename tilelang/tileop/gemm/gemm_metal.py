@@ -33,6 +33,7 @@ class GemmMetal(GemmBase):
         warp_col_tiles = int(self.N // n_warp)
 
         from tilelang.intrinsics.metal_macro_generator import MPSIntrinEmitter, MPSSimdgroupEmitter
+        from tilelang.jit.adapter.torch.metal import metal_gemm_backend
 
         A_region = self.ARegion
         B_region = self.BRegion
@@ -40,7 +41,15 @@ class GemmMetal(GemmBase):
 
         C_buf = C_region.buffer
 
-        c_scope_is_simdgroup = is_metal_simdgroup(C_buf)
+        # When C is in local.fragment / metal.simdgroup / metal.cooperative_tensor,
+        # MetalFragmentTo{Simdgroup,CooperativeTensor} has already remapped the
+        # scope and we dispatch on the buffer's own scope. When C is in shared
+        # scope the rewrite pass did not touch it, so fall back to the env-var
+        # selector — otherwise a shared-C kernel would silently use the MPP
+        # path on M3 even with TILELANG_METAL_GEMM_BACKEND=simdgroup.
+        c_scope_is_simdgroup = is_metal_simdgroup(C_buf) or (
+            is_shared(C_buf) and metal_gemm_backend() == "simdgroup"
+        )
 
         def _build_emitter(emitter_cls):
             return emitter_cls(
